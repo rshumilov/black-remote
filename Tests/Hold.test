@@ -1,0 +1,235 @@
+import AppKit
+
+@main enum HoldTest {
+  static var count = 0
+  static func check(_ ok: Bool, _ name: String) {
+    if !ok {
+      print("FAIL", name)
+      exit(1)
+    }
+    print("PASS", name)
+    count += 1
+    fflush(stdout)
+  }
+  @MainActor static func wait(_ name: String, _ f: () -> Bool) async {
+    let until = now() + 5.0
+    while !f() && now() < until { try? await Task.sleep(nanoseconds: 10_000_000) }
+    check(f(), name)
+  }
+  @MainActor static func main() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+      await run()
+      app.terminate(nil)
+    }
+    app.run()
+  }
+  @MainActor static func run() async {
+    let s = Server()
+    let key = Pair.random()
+    let d = Desktop(w: 960, h: 600, scale: 1)
+    let v = Viewer(route: .test, key: key, screen: d)
+    var leased = false
+    var streaming = false
+    var ready = false
+    var starts = 0
+    var ends = 0
+    var holds = 0
+    var resumes = 0
+    var pairs = 0
+    var console = true
+    s.readyToControl = { console }
+    var applied = 0
+    var releases = 0
+    var bytes = 0
+    var frames = 0
+    var decoded = 0
+    var first = [UInt64: Bool]()
+    let samples = (0..<5).map { testFrame(d.w, d.h, $0) }
+    var index = 0
+    let source = Task { @MainActor in
+      while !Task.isCancelled {
+        index += 1
+        if streaming { s.frame(samples[index % samples.count], epoch: s.epoch) }
+        try? await Task.sleep(nanoseconds: 33_333_333)
+      }
+    }
+    s.listening = { ready = true }
+    s.failure = {
+      print("FAIL", $0)
+      exit(2)
+    }
+    s.begin = { _, e in
+      precondition(!leased)
+      starts += 1
+      leased = true
+      streaming = true
+      s.frame(samples[0], epoch: e)
+    }
+    s.end = {
+      precondition(leased)
+      ends += 1
+      leased = false
+      streaming = false
+    }
+    s.suspend = {
+      holds += 1
+      streaming = false
+    }
+    s.resume = { _, e in
+      precondition(leased)
+      resumes += 1
+      streaming = true
+      s.frame(samples[0], epoch: e)
+    }
+    s.post = { if $0.action == .release { releases += 1 } else { applied += 1 } }
+    s.frameSent = { _, keyFrame, n in
+      if first[s.epoch] == nil { first[s.epoch] = keyFrame }
+      frames += 1
+      bytes += n
+    }
+    v.paired = { pairs += 1 }
+    v.decoded = { _, e, _ in
+      decoded += 1
+      v.displayed(e)
+    }
+    try! s.start(.test, key)
+    await wait("TLS listener", { ready })
+    v.start()
+    await wait("moving stream visible", { v.hasFrame && decoded >= 12 })
+    let before = s.epoch
+    v.input(Stroke(action: .keyDown, key: 13))
+    await wait("synthetic held input applied", { applied == 1 })
+    let r = releases
+    v.setVisible(false)
+    await wait(
+      "background stops capture and releases input",
+      { !streaming && leased && v.phase == .background && s.phase == .background && releases > r })
+    let f0 = frames
+    let b0 = bytes
+    let d0 = decoded
+    let i0 = index
+    for _ in 0..<10 {
+      s.frame(samples[1], epoch: before)
+      s.frame(samples[0], epoch: s.epoch)
+    }
+    try? await Task.sleep(nanoseconds: 6_800_000_000)
+    print(
+      "background ms 6800, source changes", index - i0, "frames", frames - f0, "video bytes",
+      bytes - b0, "pings", v.backgroundPings, "pairs", pairs)
+    check(
+      index - i0 > 120 && bytes == b0 && decoded == d0 && frames == f0 && starts == 1 && ends == 0
+        && leased, "zero background video and no display reconfiguration")
+    check(
+      (1...2).contains(v.backgroundPings) && pairs == 1, "quiet heartbeat keeps connection alive")
+    check(v.input(Stroke(action: .down)) == nil && !v.hasFrame, "hidden input rejected")
+    let at = now()
+    v.setVisible(true)
+    check(v.input(Stroke(action: .keyDown)) == nil, "no input until fresh frame")
+    await wait("fresh frame on automatic return", { v.hasFrame && s.phase == .live })
+    print("warm resume to decoded ms", Int((now() - at) * 1000))
+    check(
+      first[v.epoch] == true && v.epoch > before && starts == 1 && ends == 0 && resumes == 1
+        && pairs == 1, "fresh IDR with same display lease and same pair")
+    for _ in 0..<8 {
+      v.setVisible(false)
+      v.setVisible(true)
+    }
+    await wait(
+      "rapid Space changes settle live without replay",
+      { v.hasFrame && v.epoch == s.epoch && applied == 1 && starts == 1 && ends == 0 })
+    v.setVisible(false)
+    await wait("second hold", { s.phase == .background })
+    s.drop()
+    await wait(
+      "Wi-Fi handoff remains in background",
+      { pairs >= 2 && s.phase == .background && v.phase == .background && !streaming })
+    check(leased && ends == 0 && starts == 1, "short hidden network outage retains one desktop")
+    v.setVisible(true)
+    await wait("return from hidden network outage", { v.hasFrame && first[v.epoch] == true })
+    v.setVisible(false)
+    await wait("waiting for local use", { s.phase == .background })
+    s.physical()
+    s.physical()
+    await wait(
+      "physical input while hidden restores both screens once",
+      { !leased && !streaming && ends == 1 && v.phase == .local })
+    s.drop()
+    await wait(
+      "local pause survives hidden reconnect",
+      { pairs >= 3 && s.phase == .local && v.epoch == s.epoch })
+    v.setVisible(true)
+    try? await Task.sleep(nanoseconds: 1_150_000_000)
+    check(
+      s.phase == .local && !leased && !v.hasFrame && starts == 1,
+      "showing Space grants no control after physical use")
+    v.input(Stroke(action: .down))
+    await wait(
+      "intentional gesture returns control", { s.phase == .live && v.hasFrame && starts == 2 })
+    check(applied == 1, "wake action is consumed")
+    v.setVisible(false)
+    await wait("hold before lock", { s.phase == .background })
+    let pairsBeforeLock = pairs
+    console = false
+    s.lock(true)
+    await wait("lock releases hold", { !leased && v.phase == .locked })
+    let lockedEpoch = s.epoch
+    let lockedBytes = bytes
+    let lockedInput = applied
+    let pingsBeforeLock = v.backgroundPings
+    try? await Task.sleep(nanoseconds: 3_850_000_000)
+    check(v.backgroundPings > pingsBeforeLock && s.hasPeer && pairs == pairsBeforeLock,
+          "hidden locked peer exchanges heartbeats without reconnecting")
+    v.setVisible(true)
+    await wait("locked peer visible", { v.phase == .locked && v.visible })
+    v.input(Stroke(action: .down))
+    s.frame(samples[1], epoch: lockedEpoch)
+    s.reject("late capture stop during lock")
+    s.lock(false)
+    try? await Task.sleep(nanoseconds: 450_000_000)
+    check(s.hasPeer && pairs == pairsBeforeLock && s.phase == .locked && s.epoch == lockedEpoch &&
+      s.soundFeed(for: lockedEpoch) == nil && !s.readingVoice && !v.hasFrame &&
+      !leased && bytes == lockedBytes && applied == lockedInput, "lock blocks early unlock, media and input")
+    console = true
+    await wait("unlock requires local priority check", { s.phase == .local && v.phase == .local })
+    check(s.epoch != lockedEpoch && s.hasPeer && pairs == pairsBeforeLock && !leased,
+          "unlock keeps both authenticated channels and rotates epoch")
+    try? await Task.sleep(nanoseconds: 250_000_000)
+    v.input(Stroke(action: .down))
+    await wait("authorized wake after unlock", { v.hasFrame && leased })
+    console = false
+    s.reject("capture stopped just before lock notification")
+    await wait("live lock retains the connection", { v.phase == .locked && !leased && !v.hasFrame })
+    check(s.hasPeer && pairs == pairsBeforeLock, "capture stop during lock does not disconnect")
+    console = true
+    await wait("live lock returns to local", { v.phase == .local })
+    v.requestControl()
+    await wait("resume after live lock", { v.hasFrame && leased })
+    v.setVisible(false)
+    await wait("hold before connection loss", { s.phase == .background })
+    s.drop()
+    v.stop()
+    try? await Task.sleep(nanoseconds: 6_300_000_000)
+    check(
+      !leased && !streaming && s.phase == .offline && starts == ends,
+      "abandoned hidden connection releases display lease within deadline")
+    source.cancel()
+    let next = Viewer(route: .test, key:key, screen:d)
+    var phases = [Phase]()
+    next.changed = { phases.append($0) }
+    let countBefore = starts
+    console = false
+    next.start()
+    await wait("join while already locked", { next.phase == .locked && s.hasPeer })
+    try? await Task.sleep(nanoseconds: 6_500_000_000)
+    check(s.hasPeer && next.phase == .locked && !next.hasFrame && starts == countBefore &&
+          !phases.contains(.live) && !leased, "no first picture timeout or desktop on locked join")
+    console = true
+    await wait("locked join needs deliberate resume", { next.phase == .local && !leased })
+    next.stop()
+    await wait("explicit leave closes locked session", { !s.hasPeer })
+    s.stop()
+    print("TOTAL", count, "starts", starts, "ends", ends, "holds", holds, "resumes", resumes)
+  }
+}
